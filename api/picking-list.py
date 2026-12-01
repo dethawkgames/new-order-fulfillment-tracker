@@ -104,6 +104,31 @@ def sheets_get(spreadsheet_id, range_str):
         return json.loads(resp.read()).get('values', [])
 
 
+SUPPLIER_DISPLAY = {'asmodee': 'Asmodee', 'universal dist': 'Universal Distribution',
+                    'universal distribution': 'Universal Distribution', 'acdd': 'ACDD'}
+# Fallback when an item has no Order Lines row (in-stock items, older orders):
+# the same product tags the weekly aggregation routes on.
+SUPPLIER_TAGS = [('asmodee', 'Asmodee'), ('alliance', 'Universal Distribution'), ('acdd', 'ACDD')]
+ORDER_LINE_SUPPLIERS = {}  # (order_name, sku) -> [supplier display names], filled by load_order_needs_stages
+
+
+def display_supplier(raw):
+    raw = str(raw or '').strip()
+    return SUPPLIER_DISPLAY.get(raw.lower(), raw)
+
+
+def line_item_supplier(order_name, sku, product_tags):
+    """Supplier label for a picking-slip line. Order Lines wins because it records where
+    the units were actually ordered (including items moved to ACDD for its minimum);
+    product tags are the fallback."""
+    from_sheet = ORDER_LINE_SUPPLIERS.get((order_name, sku)) if sku else None
+    if from_sheet:
+        return ' / '.join(from_sheet)
+    tags_lower = {t.strip().lower() for t in (product_tags or [])}
+    from_tags = [name for tag, name in SUPPLIER_TAGS if tag in tags_lower]
+    return ' / '.join(from_tags) or None
+
+
 def load_order_needs_stages():
     """(order_name, sku) -> least-advanced stage of that order's units for the SKU, from the
     Order Lines tab: 'Arrived' once every unit is received, 'Shipped' once every unit has
@@ -114,6 +139,7 @@ def load_order_needs_stages():
     except Exception:
         return None  # Sheets unavailable - callers treat this as "can't verify", not "not ready"
     stages = {}
+    ORDER_LINE_SUPPLIERS.clear()
     for row in rows:
         row = list(row) + [''] * (9 - len(row))
         order_name, sku = str(row[2]).strip(), str(row[4]).strip()
@@ -123,6 +149,11 @@ def load_order_needs_stages():
             qty, ordered, shipped, received = (int(float(x or 0)) for x in (row[5], row[6], row[7], row[8]))
         except ValueError:
             continue
+        supplier = display_supplier(row[3])
+        if supplier:
+            names = ORDER_LINE_SUPPLIERS.setdefault((order_name, sku), [])
+            if supplier not in names:
+                names.append(supplier)
         stage = ('Arrived' if received >= qty else 'Shipped' if shipped >= qty
                  else 'Ordered' if ordered >= qty else 'NotOrdered')
         key = (order_name, sku)
@@ -436,6 +467,7 @@ def get_order_details(order_ids):
                 'imageUrl': image_url,
                 'binLabel': format_bin_locations(bin_locations),
                 'notReadyBadge': not_ready_badge,
+                'supplier': line_item_supplier(node['name'], li.get('sku'), product.get('tags')),
             })
 
         orders.append({
@@ -539,6 +571,8 @@ def build_order_flowables(order, styles):
             title_bits += f"<br/><font size=8 color='#6b5a63'>{li['variantTitle']}</font>"
         if li['sku']:
             title_bits += f"<br/><font size=8 color='#6b5a63'>SKU: {li['sku']}</font>"
+        if li.get('supplier'):
+            title_bits += f"<br/><font size=9 color='#38112F'><b>Supplier: {li['supplier']}</b></font>"
         if li.get('binLabel'):
             title_bits += f"<br/><font size=9 color='#059B9C'><b>{li['binLabel']}</b></font>"
         if li.get('notReadyBadge'):
